@@ -32,11 +32,22 @@ jobs:
           path="lightning-staging/$EXPECTED_SHA/$name"
           apk="$RUNNER_TEMP/$name"
           api="repos/$GITHUB_REPOSITORY"
-          gh api --method GET -H 'Accept: application/vnd.github.raw+json' "$api/contents/$path" -f ref="$STAGE_COMMIT" > "$apk"
-          test "$(wc -c < "$apk" | tr -d ' ')" = "$EXPECTED_SIZE"
-          test "$(sha256sum "$apk" | cut -d ' ' -f 1)" = "$EXPECTED_SHA"
+          echo "Downloading staged APK: $tag"
+          # Use curl's binary-safe file output. gh api can pass raw binary through a text transformer.
+          curl --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --connect-timeout 20 --max-time 180 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header 'Accept: application/vnd.github.raw+json' \
+            --output "$apk" \
+            "https://api.github.com/$api/contents/$path?ref=$STAGE_COMMIT" \
+            || { echo "::error::Staged APK download failed."; exit 1; }
+          actual_size="$(wc -c < "$apk" | tr -d ' ')"
+          [[ "$actual_size" = "$EXPECTED_SIZE" ]] || { echo "::error::APK size mismatch: expected $EXPECTED_SIZE, got $actual_size"; exit 1; }
+          actual_sha="$(sha256sum "$apk" | cut -d ' ' -f 1)"
+          [[ "$actual_sha" = "$EXPECTED_SHA" ]] || { echo "::error::APK SHA-256 mismatch."; exit 1; }
           echo "Staged APK verified: $tag, $EXPECTED_SIZE bytes"
 
+          echo "Checking release metadata: $tag"
           # Include drafts. Do not replace an already published binary.
           release="$(gh api --paginate "$api/releases?per_page=100" | jq -cs --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | first // empty')"
           if [[ -z "$release" ]]; then
@@ -59,6 +70,7 @@ jobs:
 
           if [[ -z "$asset" ]]; then
             [[ "$draft" = true ]] || { echo "Published release has no matching APK. Refusing to change it."; exit 1; }
+            echo "Uploading verified APK to draft release: $tag"
             curl --silent --show-error --fail-with-body --connect-timeout 20 --max-time 240 \
               --request POST --header "Authorization: Bearer $GH_TOKEN" \
               --header 'Accept: application/vnd.github+json' \
@@ -67,6 +79,7 @@ jobs:
               "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$name" > "$RUNNER_TEMP/lightning-asset.json"
           fi
 
+          echo "Checking uploaded APK digest and size: $tag"
           # Verify the stored release asset before publishing the draft.
           for attempt in {1..10}; do
             release="$(gh api "$api/releases/$id")"

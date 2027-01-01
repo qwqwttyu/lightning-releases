@@ -1,0 +1,83 @@
+name: Lightning APK release
+on:
+  repository_dispatch:
+    types: [lightning-publish-v1]
+permissions:
+  contents: write
+concurrency:
+  group: lightning-apk-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ github.event.client_payload.version }}
+      EXPECTED_SHA: ${{ github.event.client_payload.sha256 }}
+      EXPECTED_SIZE: ${{ github.event.client_payload.size }}
+      STAGE_COMMIT: ${{ github.event.client_payload.commit }}
+    steps:
+      - name: Verify staged APK and publish release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]]
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$EXPECTED_SIZE" =~ ^[1-9][0-9]{0,7}$ ]]
+          [[ "$EXPECTED_SIZE" -le 52428800 ]]
+          [[ "$STAGE_COMMIT" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]]
+          tag="v$VERSION"
+          name="lightning-v$VERSION.apk"
+          path="lightning-staging/$EXPECTED_SHA/$name"
+          apk="$RUNNER_TEMP/$name"
+          api="repos/$GITHUB_REPOSITORY"
+          gh api --method GET -H 'Accept: application/vnd.github.raw+json' "$api/contents/$path" -f ref="$STAGE_COMMIT" > "$apk"
+          test "$(wc -c < "$apk" | tr -d ' ')" = "$EXPECTED_SIZE"
+          test "$(sha256sum "$apk" | cut -d ' ' -f 1)" = "$EXPECTED_SHA"
+          echo "Staged APK verified: $tag, $EXPECTED_SIZE bytes"
+
+          # Include drafts. Do not replace an already published binary.
+          release="$(gh api --paginate "$api/releases?per_page=100" | jq -cs --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | first // empty')"
+          if [[ -z "$release" ]]; then
+            release="$(jq -n --arg tag "$tag" --arg title "Lightning V$VERSION" '{tag_name:$tag,name:$title,body:"Lightning Android APK",draft:true,prerelease:false}' | gh api --method POST "$api/releases" --input -)"
+          fi
+          id="$(jq -er '.id | numbers' <<< "$release")"
+          [[ "$id" =~ ^[0-9]+$ ]]
+          [[ "$(jq -r .tag_name <<< "$release")" = "$tag" ]]
+          draft="$(jq -r .draft <<< "$release")"
+          [[ "$(jq -r .prerelease <<< "$release")" = false ]]
+          asset="$(jq -c --arg name "$name" '[.assets[] | select(.name == $name)] | first // empty' <<< "$release")"
+
+          # GitHub documents that an empty starter asset from a failed upload may be removed.
+          if [[ -n "$asset" && "$draft" = true ]] && jq -e '.state == "starter" and .size == 0' <<< "$asset" >/dev/null; then
+            aid="$(jq -er '.id | numbers' <<< "$asset")"
+            [[ "$aid" =~ ^[0-9]+$ ]]
+            gh api --method DELETE "$api/releases/assets/$aid"
+            asset=""
+          fi
+
+          if [[ -z "$asset" ]]; then
+            [[ "$draft" = true ]] || { echo "Published release has no matching APK. Refusing to change it."; exit 1; }
+            curl --silent --show-error --fail-with-body --connect-timeout 20 --max-time 240 \
+              --request POST --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Accept: application/vnd.github+json' \
+              --header 'Content-Type: application/vnd.android.package-archive' \
+              --data-binary "@$apk" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$name" > "$RUNNER_TEMP/lightning-asset.json"
+          fi
+
+          # Verify the stored release asset before publishing the draft.
+          for attempt in {1..10}; do
+            release="$(gh api "$api/releases/$id")"
+            asset="$(jq -c --arg name "$name" '[.assets[] | select(.name == $name)] | first // empty' <<< "$release")"
+            if [[ -n "$asset" ]] && jq -e --arg digest "sha256:$EXPECTED_SHA" --argjson size "$EXPECTED_SIZE" '.state=="uploaded" and .digest==$digest and .size==$size' <<< "$asset" >/dev/null; then
+              break
+            fi
+            if [[ "$attempt" = 10 ]]; then echo "APK asset digest or size differs; release not published."; exit 1; fi
+            sleep 2
+          done
+          if [[ "$(jq -r .draft <<< "$release")" = true ]]; then
+            gh api --method PATCH "$api/releases/$id" -F draft=false -F prerelease=false > /dev/null
+          fi
+          echo "Published $tag"
